@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import os
 import struct
 import time
 from collections import deque
@@ -43,6 +44,7 @@ from .modbus import (
     build_write_response_pdu,
     read_frame,
 )
+from .rtu import RtuUpstream, SerialConfig
 
 # 下游 FC03 请求数量合法范围
 MIN_QTY = 1
@@ -491,27 +493,80 @@ class CoalescingScheduler:
 
 
 class GatewayServer:
-    """下游 Modbus TCP 服务端 + 调度器 + 上游客户端的组装。"""
+    """下游 Modbus TCP 服务端 + 调度器 + 上游客户端(TCP 或 RTU)的组装。"""
 
     def __init__(
         self,
         listen_host: str,
         listen_port: int,
-        upstream_host: str,
-        upstream_port: int,
+        upstream: Any,
         *,
         window_ms: float = 20.0,
         max_regs: int = MAX_READ_REGS,
+        upstream_mode: str = "tcp",
+        upstream_desc: str = "",
     ):
         self.listen_host = listen_host
         self.listen_port = listen_port
-        self.upstream = ModbusTcpClient(upstream_host, upstream_port)
+        self.upstream = upstream
+        self.upstream_mode = upstream_mode
+        self.upstream_desc = upstream_desc
         self.events = EventLog()
+        # RTU 上游的串口事件(rx/tx/timeout/purge/...)直接进网关事件流
+        if isinstance(upstream, RtuUpstream):
+            upstream.events = self.events
         self.scheduler = CoalescingScheduler(
             self.upstream, self.events, window_ms=window_ms, max_regs=max_regs
         )
         self._server: asyncio.AbstractServer | None = None
         self._conn_counter = itertools.count(1)
+
+    @classmethod
+    def build_from_env(
+        cls,
+        listen_host: str,
+        listen_port: int,
+        *,
+        window_ms: float = 20.0,
+        max_regs: int = MAX_READ_REGS,
+        rtu_fd: int | None = None,
+    ) -> "GatewayServer":
+        """按环境变量组装上游: UPSTREAM_MODE=rtu 走串口, 否则走 Modbus TCP。"""
+        mode = os.getenv("UPSTREAM_MODE", "tcp").strip().lower()
+        if mode == "rtu":
+            cfg = SerialConfig(
+                # 真实硬件填 /dev/ttyUSB0 等; compose 伪终端栈填 unix:///dev/rtu/gateway.sock
+                path=os.getenv("RTU_SERIAL", "unix:///dev/rtu/gateway.sock"),
+                baudrate=int(os.getenv("RTU_BAUD", "9600")),
+                data_bits=int(os.getenv("RTU_DATA_BITS", "8")),
+                parity=os.getenv("RTU_PARITY", "N"),
+                stop_bits=float(os.getenv("RTU_STOP_BITS", "1")),
+            )
+            upstream = RtuUpstream(
+                cfg.path,
+                baudrate=cfg.baudrate,
+                data_bits=cfg.data_bits,
+                parity=cfg.parity,
+                stop_bits=cfg.stop_bits,
+                response_deadline=float(os.getenv("RTU_RESPONSE_DEADLINE_MS", "1000")) / 1000.0,
+                purge_ms=float(os.getenv("RTU_PURGE_MS", "300")),
+                t35_ms=float(os.getenv("RTU_T35_MS", "0")),
+                t15_ms=float(os.getenv("RTU_T15_MS", "0")),
+                fd=rtu_fd,
+            )
+            return cls(
+                listen_host, listen_port, upstream,
+                window_ms=window_ms, max_regs=max_regs,
+                upstream_mode="rtu", upstream_desc=cfg.describe(),
+            )
+        host = os.getenv("SLAVE_HOST", "slave")
+        port = int(os.getenv("SLAVE_MODBUS_PORT", "502"))
+        upstream = ModbusTcpClient(host, port)
+        return cls(
+            listen_host, listen_port, upstream,
+            window_ms=window_ms, max_regs=max_regs,
+            upstream_mode="tcp", upstream_desc=f"{host}:{port}",
+        )
 
     async def start(self) -> asyncio.AbstractServer:
         self.scheduler.start()
@@ -521,7 +576,9 @@ class GatewayServer:
         self.events.add(
             "gateway_start",
             listen=f"{self.listen_host}:{self.listen_port}",
-            upstream=f"{self.upstream.host}:{self.upstream.port}",
+            upstream_mode=self.upstream_mode,
+            upstream=self.upstream_desc or
+            f"{self.upstream.host}:{self.upstream.port}",
             window_ms=self.scheduler.window * 1000,
             max_regs=self.scheduler.max_regs,
         )

@@ -36,6 +36,8 @@ from .trial import DEMO_OPERATIONS, burst_operations, run_operations
 
 GATEWAY_LISTEN_HOST = os.getenv("GATEWAY_LISTEN_HOST", "0.0.0.0")
 GATEWAY_LISTEN_PORT = int(os.getenv("GATEWAY_LISTEN_PORT", "5020"))
+# 上游模式: tcp(默认, Modbus TCP 从站) 或 rtu(串口老仪表)
+UPSTREAM_MODE = os.getenv("UPSTREAM_MODE", "tcp").strip().lower()
 SLAVE_HOST = os.getenv("SLAVE_HOST", "slave")
 SLAVE_MODBUS_PORT = int(os.getenv("SLAVE_MODBUS_PORT", "502"))
 SLAVE_ADMIN_URL = os.getenv(
@@ -47,17 +49,24 @@ COALESCE_WINDOW_MS = float(os.getenv("COALESCE_WINDOW_MS", "20"))
 TRIAL_GATEWAY_HOST = os.getenv("TRIAL_GATEWAY_HOST", "127.0.0.1")
 TRIAL_GATEWAY_PORT = int(os.getenv("TRIAL_GATEWAY_PORT", str(GATEWAY_LISTEN_PORT)))
 
+# RTU 上游串口配置(仅 UPSTREAM_MODE=rtu 时生效); 真实硬件填 /dev/ttyUSB0
+RTU_SERIAL = os.getenv("RTU_SERIAL", "unix:///dev/rtu/gateway.sock")
+RTU_BAUD = int(os.getenv("RTU_BAUD", "9600"))
+RTU_DATA_BITS = int(os.getenv("RTU_DATA_BITS", "8"))
+RTU_PARITY = os.getenv("RTU_PARITY", "N")
+RTU_STOP_BITS = float(os.getenv("RTU_STOP_BITS", "1"))
+RTU_RESPONSE_DEADLINE_MS = float(os.getenv("RTU_RESPONSE_DEADLINE_MS", "1000"))
+RTU_PURGE_MS = float(os.getenv("RTU_PURGE_MS", "300"))
+
 gateway: GatewayServer | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global gateway
-    gateway = GatewayServer(
+    gateway = GatewayServer.build_from_env(
         GATEWAY_LISTEN_HOST,
         GATEWAY_LISTEN_PORT,
-        SLAVE_HOST,
-        SLAVE_MODBUS_PORT,
         window_ms=COALESCE_WINDOW_MS,
     )
     await gateway.start()
@@ -70,10 +79,11 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Modbus TCP 合读网关 · 试验与核对 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "只转发 FC03/FC06; 短窗合读重叠/相邻保持寄存器(单读<=125); "
-        "按接单顺序以写为屏障; 合读遇非法地址(02)自动拆读。"
+        "按接单顺序以写为屏障; 合读遇非法地址(02)自动拆读; "
+        "可选 Modbus RTU 串口上游(UPSTREAM_MODE=rtu)。"
     ),
     lifespan=lifespan,
 )
@@ -161,16 +171,28 @@ class DemoRequest(BaseModel):
 
 @app.get("/health", tags=["meta"])
 async def health() -> dict[str, Any]:
-    return {
+    health_info: dict[str, Any] = {
         "status": "ok",
         "service": "modbus-coalescing-gateway",
         "gateway_modbus": f"{GATEWAY_LISTEN_HOST}:{GATEWAY_LISTEN_PORT}",
-        "upstream_slave": f"{SLAVE_HOST}:{SLAVE_MODBUS_PORT}",
+        "upstream_mode": UPSTREAM_MODE,
+        "upstream": gateway.upstream_desc if gateway else "",
         "slave_admin": SLAVE_ADMIN_URL,
         "coalesce_window_ms": COALESCE_WINDOW_MS,
         "max_read_registers": 125,
         "forwarded_fc": [3, 6],
     }
+    if UPSTREAM_MODE == "rtu":
+        health_info["rtu"] = {
+            "serial": RTU_SERIAL,
+            "baudrate": RTU_BAUD,
+            "data_bits": RTU_DATA_BITS,
+            "parity": RTU_PARITY,
+            "stop_bits": RTU_STOP_BITS,
+            "response_deadline_ms": RTU_RESPONSE_DEADLINE_MS,
+            "purge_ms": RTU_PURGE_MS,
+        }
+    return health_info
 
 
 @app.get("/gateway/events", tags=["trace"])

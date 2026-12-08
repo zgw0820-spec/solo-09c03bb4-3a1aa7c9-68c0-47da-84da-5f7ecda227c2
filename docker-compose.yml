@@ -1,5 +1,8 @@
-# Modbus TCP 合读网关 + 本地 PLC 从站
-# 启动: docker compose up --build
+# Modbus TCP 合读网关 + 本地 PLC 从站(TCP) / 伪终端 RTU 从站
+# 默认栈(TCP 上游):
+#   docker compose up --build
+# 带 RTU 串口上游的栈(网关 + 伪终端 RTU 老仪表):
+#   docker compose --profile rtu up --build
 # 试发演示: curl -X POST http://127.0.0.1:8000/trial/demo -H 'Content-Type: application/json' -d '{}'
 # 看从站实收顺序: curl http://127.0.0.1:8000/slave/order
 # 网关派发事件:   curl http://127.0.0.1:8000/gateway/events
@@ -45,7 +48,8 @@ services:
       API_PORT: "8000"
       GATEWAY_LISTEN_HOST: "0.0.0.0"
       GATEWAY_LISTEN_PORT: "5020"
-      # 上游本地从站(compose 服务名)
+      # 上游本地从站(compose 服务名); UPSTREAM_MODE 默认 tcp
+      UPSTREAM_MODE: "tcp"
       SLAVE_HOST: "slave"
       SLAVE_MODBUS_PORT: "502"
       SLAVE_ADMIN_URL: "http://slave:8081"
@@ -66,6 +70,110 @@ services:
     networks:
       - modbusnet
     restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # RTU 串口上游栈(profile=rtu): pty_hub 用一对 AF_UNIX socket 模拟一根串口线
+  #   rtu-ptymaster 监听共享卷上的两个 socket 并双向透传(虚拟串口线)
+  #   rtu-slave     连接 slave.sock (伪终端 RTU 老仪表, 站号 1)
+  #   gateway-rtu   连接 gateway.sock (网关的可选 RTU 上游)
+  # 启用: docker compose --profile rtu up --build
+  # 真实硬件: 删掉这三个服务, 给 gateway 设 RTU_SERIAL=/dev/ttyUSB0 并 devices 透传
+  # -------------------------------------------------------------------------
+  rtu-ptymaster:
+    build: .
+    container_name: modbus-gw-ptymaster
+    profiles: ["rtu"]
+    command: ["python", "-m", "app.pty_hub"]
+    environment:
+      PTY_GATEWAY_SOCK: "/dev/rtu/gateway.sock"
+      PTY_SLAVE_SOCK: "/dev/rtu/slave.sock"
+      PTY_BAUD_REFERENCE: "9600"
+    volumes:
+      - rtu_dev:/dev/rtu
+    networks:
+      - modbusnet
+    restart: unless-stopped
+
+  rtu-slave:
+    build: .
+    container_name: modbus-gw-rtu-slave
+    profiles: ["rtu"]
+    command: ["python", "-m", "app.rtu_slave"]
+    depends_on:
+      - rtu-ptymaster
+    environment:
+      RTU_SLAVE_SERIAL: "unix:///dev/rtu/slave.sock"
+      RTU_SLAVE_BAUD: "9600"
+      RTU_DATA_BITS: "8"
+      RTU_PARITY: "N"
+      RTU_STOP_BITS: "1"
+      RTU_SLAVE_STATION: "1"
+      # 应答分片: 每 3 字节一段, 段间 5ms(>9600 的 t1.5≈1.6ms), 验证分片收齐
+      RTU_SLAVE_FRAGMENT_BYTES: "3"
+      RTU_SLAVE_FRAGMENT_GAP_MS: "5"
+      SLAVE_ILLEGAL_RANGES: "12-15"
+      SLAVE_ADMIN_HOST: "0.0.0.0"
+      SLAVE_ADMIN_PORT: "8082"
+    volumes:
+      - rtu_dev:/dev/rtu
+    ports:
+      - "8082:8082"   # RTU 从站管理 HTTP(/order /rtu/config /rtu/late ...)
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8082/health', timeout=3).status==200 else 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+      start_period: 2s
+    networks:
+      - modbusnet
+    restart: unless-stopped
+
+  gateway-rtu:
+    build: .
+    container_name: modbus-gw-gateway-rtu
+    profiles: ["rtu"]
+    depends_on:
+      - rtu-ptymaster
+      - rtu-slave
+    command: ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      API_HOST: "0.0.0.0"
+      API_PORT: "8000"
+      GATEWAY_LISTEN_HOST: "0.0.0.0"
+      GATEWAY_LISTEN_PORT: "5020"
+      # 关键: 切换到串口 RTU 上游(经 pty_hub 的虚拟串口线)
+      UPSTREAM_MODE: "rtu"
+      RTU_SERIAL: "unix:///dev/rtu/gateway.sock"
+      RTU_BAUD: "9600"
+      RTU_DATA_BITS: "8"
+      RTU_PARITY: "N"
+      RTU_STOP_BITS: "1"
+      # 最晚应答时限(从请求发完起计时)与迟到帧 purge 窗
+      RTU_RESPONSE_DEADLINE_MS: "1000"
+      RTU_PURGE_MS: "300"
+      COALESCE_WINDOW_MS: "20"
+      # RTU 从站管理口(同网络服务名)
+      SLAVE_ADMIN_URL: "http://rtu-slave:8082"
+      TRIAL_GATEWAY_HOST: "127.0.0.1"
+      TRIAL_GATEWAY_PORT: "5020"
+    volumes:
+      - rtu_dev:/dev/rtu
+    ports:
+      - "8000:8000"
+      - "5020:5020"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status==200 else 1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+      start_period: 3s
+    networks:
+      - modbusnet
+    restart: unless-stopped
+
+volumes:
+  rtu_dev:
+    driver: local
 
 networks:
   modbusnet:

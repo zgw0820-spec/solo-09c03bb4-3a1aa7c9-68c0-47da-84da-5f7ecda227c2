@@ -16,7 +16,8 @@ COPY app /app/app
 
 # 网关: FastAPI(8000) 生命周期内启动 Modbus TCP 网关(5020)
 # 从站: python -m app.slave (Modbus 502 + 管理 HTTP 8081)
-EXPOSE 8000 5020 502 8081
+# RTU 栈(profile=rtu): pty_hub 虚拟串口线 + rtu_slave(管理 HTTP 8082) + gateway-rtu
+EXPOSE 8000 5020 502 8081 8082
 
 # 默认启动网关; compose 中 slave 服务覆盖为 python -m app.slave
 CMD ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8000"]

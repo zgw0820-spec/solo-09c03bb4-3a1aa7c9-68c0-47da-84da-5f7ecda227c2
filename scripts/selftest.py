@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT))
 
 SLAVE_PORT = int(os.getenv("SELFTEST_SLAVE_PORT", "15050"))
 GW_PORT = int(os.getenv("SELFTEST_GW_PORT", "15020"))
+RTU_GW_PORT = int(os.getenv("SELFTEST_RTU_GW_PORT", "15021"))
 API_BASE = os.getenv("SELFTEST_API_BASE", "http://127.0.0.1:18000")
 GW_RAW = os.getenv("SELFTEST_GW_RAW", f"127.0.0.1:{GW_PORT}")
 
@@ -230,13 +231,19 @@ def check_trace_matches_slave(suite: Suite, events: list[dict[str, Any]],
 
 async def run_inproc() -> int:
     from app.gateway import GatewayServer
+    from app.modbus import ModbusTcpClient
     from app.slave import SlaveState, run_modbus_server
     from app.trial import DEMO_OPERATIONS, burst_operations, run_concurrent, run_pipelined
 
     suite = Suite("inproc 自测")
     state = SlaveState()  # 默认非法区间 12..15, 寄存器值 = addr+1
     slave_server = await run_modbus_server(state, "127.0.0.1", SLAVE_PORT)
-    gw = GatewayServer("127.0.0.1", GW_PORT, "127.0.0.1", SLAVE_PORT, window_ms=25.0)
+    gw = GatewayServer(
+        "127.0.0.1", GW_PORT,
+        ModbusTcpClient("127.0.0.1", SLAVE_PORT),
+        window_ms=25.0, upstream_mode="tcp",
+        upstream_desc=f"127.0.0.1:{SLAVE_PORT}",
+    )
     await gw.start()
     await asyncio.sleep(0.3)
 
@@ -472,7 +479,222 @@ async def run_inproc() -> int:
         slave_server.close()
         await slave_server.wait_closed()
 
+    # RTU 上游套件(独立 PTY 串口线, 不影响上面的 TCP 用例)
+    await run_rtu_inproc(suite)
     return suite.summary()
+
+
+# ---------------------------------------------------------------------------
+# RTU 上游 inproc 套件(伪终端串口线)
+# ---------------------------------------------------------------------------
+
+def _pty_no_echo(fd: int) -> None:
+    import termios
+    attrs = termios.tcgetattr(fd)
+    attrs[3] &= ~(termios.ECHO | termios.ECHONL | termios.ICANON | termios.ISIG)
+    attrs[0] &= ~(termios.IXON | termios.IXOFF | termios.ICRNL)
+    attrs[1] &= ~termios.OPOST
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+
+
+def _spawn_serial_relay(gw_master: int, sl_master: int) -> int:
+    """子进程: 在两对 PTY 的 master 端双向透传, 等效一根全双工串口线。"""
+    import select
+    pid = os.fork()
+    if pid > 0:
+        return pid
+    try:
+        while True:
+            r, _, _ = select.select([gw_master, sl_master], [], [])
+            for fd in r:
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    os._exit(0)
+                if not data:
+                    os._exit(0)
+                os.write(sl_master if fd == gw_master else gw_master, data)
+    except BaseException:
+        os._exit(1)
+
+
+async def run_rtu_inproc(suite: Suite) -> int:
+    import pty
+    from app.gateway import GatewayServer
+    from app.rtu import RtuUpstream, SerialConfig
+    from app.rtu_slave import RtuSlave
+    from app.slave import SlaveState
+    from app.trial import run_pipelined
+
+    suite.section("R0 RTU 上游: 伪终端串口线启动")
+    gw_master, gw_pty = pty.openpty()
+    sl_master, sl_pty = pty.openpty()
+    for fd in (gw_master, gw_pty, sl_master, sl_pty):
+        _pty_no_echo(fd)
+    relay_pid = _spawn_serial_relay(gw_master, sl_master)
+
+    rtu_state = SlaveState(illegal_ranges=[(12, 15)])
+    serial_cfg = SerialConfig("pty-slave", baudrate=9600)
+    rtu_slave = RtuSlave(
+        rtu_state, serial_cfg, station=1,
+        fragment_bytes=3, fragment_gap_ms=5.0, fd=sl_pty,
+    )
+    # 网关侧: deadline 300ms, purge 250ms, 固定 t35/t15 让用例时序确定
+    upstream = RtuUpstream(
+        "pty-gw", baudrate=9600,
+        response_deadline=0.3, purge_ms=250,
+        t35_ms=2.0, t15_ms=2.0, fd=gw_pty,
+    )
+    rtu_gw = GatewayServer(
+        "127.0.0.1", RTU_GW_PORT, upstream,
+        window_ms=10.0, upstream_mode="rtu",
+        upstream_desc=serial_cfg.describe(),
+    )
+    await rtu_slave.start()
+    await rtu_gw.start()
+    await asyncio.sleep(0.15)
+    # RTU 连接为惰性建立, rtu_open 在首笔事务时才出现, 放到 R1 后核对
+    try:
+        # R1: FC03 正常读(从站 3 字节分片, gap 5ms > t15 2ms)
+        suite.section("R1 RTU FC03 分片应答收齐 + CRC/站号/字数核对")
+        r1 = await raw_roundtrip("127.0.0.1", RTU_GW_PORT, [
+            mbap(0xA001, 1, raw_read_pdu(0, 4)),
+        ])
+        tid1, _u1, p1 = r1[0]
+        suite.check(tid1 == 0xA001 and exception_code(p1) is None
+                    and read_data(p1) == [1, 2, 3, 4],
+                    "RTU 上游 FC03 读 4 字成功且 TCP 侧沿用原 TID", f"{tid1:#x} {p1.hex()}")
+        rtu_order = rtu_state.get_order()
+        suite.check(len(rtu_order) == 1 and rtu_order[0]["transport"] == "rtu"
+                    and rtu_order[0]["fc"] == 3 and rtu_order[0]["addr"] == 0
+                    and rtu_order[0]["qty"] == 4,
+                    "RTU 从站实收 1 笔 FC03 0/4", json.dumps(rtu_order, ensure_ascii=False))
+        suite.check(rtu_slave.stats["fragmented_replies"] >= 1,
+                    "应答确实分多次写出(模拟串口分片)", str(rtu_slave.stats))
+        suite.check(any(e.get("kind") == "rtu_open" for e in rtu_gw.events.all()),
+                    "RTU 串口惰性打开事件 rtu_open 已记录(设备/波特率/t3.5/t1.5/deadline)")
+        rx_ev = [e for e in rtu_gw.events.all() if e.get("kind") == "rtu_rx"]
+        suite.check(bool(rx_ev), "网关记录 rtu_rx(收齐并通过 CRC/站号/功能码/字数校验)")
+
+        # R2: FC06 写 + 回显核对
+        suite.section("R2 RTU FC06 写单寄存器 + 写回显核对")
+        r2 = await raw_roundtrip("127.0.0.1", RTU_GW_PORT, [
+            mbap(0xA002, 1, raw_write_pdu(300, 0xBEEF)),
+        ])
+        tid2, _u2, p2 = r2[0]
+        suite.check(tid2 == 0xA002 and exception_code(p2) is None
+                    and p2 == raw_write_pdu(300, 0xBEEF),
+                    "RTU FC06 成功且回显与请求一致", f"{tid2:#x} {p2.hex()}")
+        suite.check(rtu_state.read_regs(300, 1)[0] == 0xBEEF, "RTU 从站寄存器 300 已落地")
+
+        # R3: 按 Unit ID 逐笔转发; 他站地址无应答 -> 0x0B
+        suite.section("R3 RTU Unit ID 逐站转发与他站超时 0x0B")
+        r3 = await raw_roundtrip("127.0.0.1", RTU_GW_PORT, [
+            mbap(0xA003, 1, raw_read_pdu(5, 2)),       # 本站: 成功
+            mbap(0xA004, 9, raw_read_pdu(5, 2)),       # 他站 9: 从站静默 -> 超时 0x0B
+        ], timeout=8.0)
+        m3 = {t: p for t, _u, p in r3}
+        suite.check(exception_code(m3.get(0xA003, b"")) is None
+                    and read_data(m3[0xA003]) == [6, 7],
+                    "Unit 1 本站读成功 [6,7]")
+        suite.check(exception_code(m3.get(0xA004, b"")) == 0x0B,
+                    "Unit 9 他站无应答, 网关回 0x0B(目标无响应)",
+                    m3.get(0xA004, b"").hex())
+        suite.check(rtu_slave.stats["foreign_station_dropped"] >= 1,
+                    "RTU 从站静默丢弃他站帧并计数", str(rtu_slave.stats))
+        suite.check(any(e.get("kind") == "rtu_timeout" for e in rtu_gw.events.all()),
+                    "网关事件记录 rtu_timeout")
+
+        # R4: 同站两个不同地址各读一个字; 第一笔迟到超时 0x0B,
+        #     迟到帧被 purge, 第二笔仍取到自己地址的值。
+        #     按题意"先后"分两条独立连接发, 避免被合读短窗并入同一批次。
+        suite.section("R4 同站两值不同地址: 首笔超时+迟到, 次笔取自己的值")
+        rtu_state.set_registers({40: 0x1111, 41: 0x2222})
+        rtu_slave.behavior.arm_late(3, 40, 500)  # 下一笔读 addr40 延迟 500ms
+        t0 = time.perf_counter()
+        first = await raw_roundtrip("127.0.0.1", RTU_GW_PORT, [
+            mbap(0xA005, 1, raw_read_pdu(40, 1)),  # 迟到 -> 0x0B
+        ], timeout=8.0)
+        # 等第一笔(含 purge)完全收尾后再发第二笔
+        await asyncio.sleep(0.35)
+        second = await raw_roundtrip("127.0.0.1", RTU_GW_PORT, [
+            mbap(0xA006, 1, raw_read_pdu(41, 1)),  # 必须取到 addr41 的 0x2222
+        ], timeout=8.0)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        p_first = first[0][2]
+        p_second = second[0][2]
+        suite.check(exception_code(p_first) == 0x0B,
+                    "第一笔(addr40)最晚应答时限内无有效应答 -> 0x0B",
+                    p_first.hex())
+        suite.check(exception_code(p_second) is None
+                    and read_data(p_second) == [0x2222],
+                    "第二笔(addr41)取到自己地址的值 0x2222, 未被迟到帧污染",
+                    p_second.hex())
+        suite.check(elapsed_ms < 2500,
+                    f"两笔总耗时 {elapsed_ms:.0f}ms(deadline300+purge250+间隔+次笔) 在合理范围")
+        purge_ev = [e for e in rtu_gw.events.all() if e.get("kind") == "rtu_purge_late"]
+        suite.check(bool(purge_ev), "迟到的整帧/残帧被 purge 排空, 不串到下一笔",
+                    json.dumps(purge_ev, ensure_ascii=False))
+        # 从站视角: 两笔请求都到达, 第一笔迟到应答也确实发了
+        r4_order = [o for o in rtu_state.get_order() if o.get("addr") in (40, 41)]
+        suite.check([(o["addr"], o["result"]) for o in r4_order] == [(40, "ok"), (41, "ok")],
+                    "RTU 从站实收两笔读且均生成应答(首笔迟到)",
+                    json.dumps(r4_order, ensure_ascii=False))
+
+        # R5: 合读收到 0x02 仍拆读; 拆读完成后才派发排队的写
+        suite.section("R5 RTU 合读 02 拆读 + 写屏障")
+        rtu_state.reset_demo()  # 非法区恢复 12..15, 值=addr+1
+        rtu_state.clear_order()
+        marker = rtu_gw.events.last_id()
+        r5 = await run_pipelined("127.0.0.1", RTU_GW_PORT, [
+            {"op": "read", "addr": 0, "qty": 8, "label": "R5-A"},
+            {"op": "read", "addr": 8, "qty": 4, "label": "R5-B"},
+            {"op": "read", "addr": 12, "qty": 4, "label": "R5-C非法"},
+            {"op": "write", "addr": 200, "value": 0x0A0A, "label": "R5-W"},
+        ])
+        ev5 = rtu_gw.events.since(marker)
+        order5 = rtu_state.get_order()
+        seq5 = [(o["fc"], o["addr"], o.get("qty") or o.get("value")) for o in order5]
+        suite.check(seq5[0] == (3, 0, 16) and order5[0]["exception_code"] == 2,
+                    "RTU 合读 [0,16) 命中非法区 -> 02", str(seq5))
+        suite.check(seq5[1:4] == [(3, 0, 8), (3, 8, 4), (3, 12, 4)],
+                    "02 后按接单顺序拆读三笔原始请求", str(seq5))
+        suite.check(seq5[4] == (6, 200, 0x0A0A),
+                    "拆读全部完成后才派发屏障写 FC06", str(seq5))
+        labels = {r.label: r for r in r5}
+        suite.check(labels["R5-A"].ok and labels["R5-A"].data == [a + 1 for a in range(0, 8)]
+                    and labels["R5-B"].ok and labels["R5-B"].data == [9, 10, 11, 12]
+                    and not labels["R5-C非法"].ok
+                    and labels["R5-C非法"].exception_code == 2
+                    and labels["R5-W"].ok,
+                    "各客户端: 好读取数 / 非法读收 02 / 写成功",
+                    json.dumps([r.to_dict() for r in r5], ensure_ascii=False)[:700])
+        verify_accept_order_invariants(suite, ev5, "R5")
+
+        # R6: 帧间静默 t3.5 被遵守(相邻两笔 RTU 事务之间存在总线空闲)
+        suite.section("R6 RTU 帧间静默 t3.5")
+        t35 = upstream.t35
+        tx_events = [e for e in rtu_gw.events.all() if e.get("kind") == "rtu_tx"]
+        suite.check(len(tx_events) >= 2 and t35 > 0,
+                    f"存在多笔 rtu_tx 且 t35={t35*1000:.2f}ms > 0")
+        # 客户端锁串行 + 每笔发送前 sleep(t35): 用事件墙钟近似核对相邻事务间隔
+        walls = [e["wall"] for e in tx_events[-3:]]
+        gaps = [walls[i + 1] - walls[i] for i in range(len(walls) - 1)]
+        suite.check(all(g >= t35 - 0.0005 for g in gaps),
+                    "相邻 RTU 事务发送间隔不小于 t3.5(含处理耗时)",
+                    f"gaps={[round(g*1000,2) for g in gaps]}ms t35={t35*1000:.2f}ms")
+
+    finally:
+        await rtu_gw.stop()
+        await rtu_slave.stop()
+        os.close(gw_master)
+        os.close(sl_master)
+        try:
+            os.kill(relay_pid, 9)
+            os.waitpid(relay_pid, 0)
+        except ChildProcessError:
+            pass
+    return 0
 
 
 # ---------------------------------------------------------------------------
